@@ -9,11 +9,14 @@
 ## 快速开始
 
 ```bash
-# 编译
+# 编译（默认带图形界面）
 cargo build --release
 
-# 首次运行（默认离线账号，数据目录 ./dusk-data）
+# 首次运行：打开窗口（默认离线账号，数据目录 ./dusk-data）
 ./target/release/dusk-launcher --offline PlayerName
+
+# 不想开窗口（服务器 / 远程 shell / CI）
+./target/release/dusk-launcher --console --offline PlayerName
 
 # 外置登录（Authlib-Injector / Yggdrasil）
 ./target/release/dusk-launcher \
@@ -27,19 +30,64 @@ cargo build --release
 ./target/release/dusk-launcher --no-mirror
 ```
 
-正式分发前，把 `src/config.rs` 里的 `REMOTE_MRPACK_URI` 换成服主自己的 mrpack 地址（见「配置」）。
+> **第一次运行会失败，这是设计如此。** `REMOTE_MRPACK_URI` 出厂是占位地址
+> `https://example.invalid/dusk/gunpack.mrpack`，一定拉不到包。启动器会明确报
+> 「阶段一 · 拉取远端整合包 失败」并在界面上直接告诉你怎么改——宁可显式失败，
+> 也不让玩家装出一份错的整合包。
+>
+> 正式分发前，把它换成服主自己的 mrpack 地址（见「配置」），或临时用
+> `--remote <地址>` 指定。注意启动器只通过 HTTP(S) 拉包，本地文件需要先用
+> 静态服务暴露出来。
+
+## 图形界面
+
+默认启动即开窗（egui/eframe，纯 Rust、不依赖 webview）：
+
+```text
+黄昏启动器  · 枪战服务器专用
+────────────────────────────────
+阶段二 · 下载文件
+[██████████████░░░░░░░░░░░░]  48%
+312.4 / 640.1 MiB
+任务：1832/4007 完成 · 8 个进行中 · 8.2 MiB/s
+```
+
+- **进度是真实的**，不是装饰：数据来自 Phanerite Core `DownloadGroup` 的
+  `Monitor`（`current`/`total`/`finished`/`downloading`），安装阶段由一条
+  250 ms 的轮询线程写入快照。
+- **界面不参与任何安装决策**。流水线仍在后台线程跑同一套编排，界面只读
+  进度快照；关掉窗口不会让流程停在「半个整合包」的中间态。
+- **失败时给出阶段与原因**，并在阶段一失败时额外说明该怎么修（见上）。
+- **中文字体**：egui 自带字体没有中日韩字形，启动器会在
+  Windows（`msyh.ttc` 等）/ macOS（`PingFang`）/ Linux（`Noto Sans CJK`、
+  `WenQuanYi`）的常见路径里找 CJK 字体挂成回退族；都找不到时界面会显式提示，
+  而不是让玩家看一屏方块。
+- **窗口创建失败自动退回控制台**（无显示环境的 CI、远程 shell），不会卡住。
+
+编译选项：
+
+```bash
+cargo build --release                                  # 默认带界面
+cargo build --release --no-default-features            # 纯文本版（不编译 eframe）
+cargo build --release --features gui-screenshot        # 仅供验证：第 2 帧截图后退出
+```
+
+`gui-screenshot` 只是给 CI 出图用的调试开关，它会打开 eframe 的 `__screenshot`。
 
 ## 流水线
 
 ```text
-[1/5] 阶段一  remote   条件请求 + 哈希比对，判定是否需要安装/更新
-[2/5] 阶段二  install  mrpack 解析 → Core 实例 → files[] 转下载任务 → overrides 落盘
-[3/5] 阶段三  install  同一个 Downloader 执行全部任务，逐文件 SHA1/SHA512 校验 + 重试
-[5/5] 阶段五  state    校验通过后原子切换生效指针，再清理旧实例
-[4/5] 阶段四  launch   JavaManager 备 Java、构造账号、launch 并等待进程退出
+[1/4]  阶段一     remote    条件请求 + 哈希比对，判定是否需要安装/更新
+[2/4]  阶段二/三  install   mrpack 解析 → Core 实例 → files[] 转下载任务
+                           → overrides 落盘 → 同一个 Downloader 执行全部任务
+                           → 逐文件 SHA1/SHA512 校验 + 重试 + 完整性闸门
+[3/4]  阶段五     state     校验通过后原子切换生效指针，再清理旧实例
+[4/4]  阶段四     launch    JavaManager 备 Java、构造账号、launch 并等待进程退出
 ```
 
-编号顺序即真实执行顺序（切换在启动之前完成）。
+进度编号是 **4 步**（对应界面与控制台上的 `[n/4]`），而设计上的阶段是五个：
+阶段三是阶段二安装过程中的下载与校验，所以合并显示；阶段五的切换必须排在
+阶段四启动之前。
 
 ### 阶段一：拉取与版本检测
 
@@ -157,6 +205,7 @@ dusk-data/                          --data-dir，默认在运行目录下
 | `config::AUTHLIB_SERVER` | 外置登录地址；`None` 表示走离线账号 |
 | `config::FILE_VERIFY_RETRIES` | 单文件校验失败的重试次数 |
 | 环境变量 `DUSK_MODRINTH_MIRROR` | Modrinth / GitHub 路径前缀代理 |
+| Cargo feature `gui` | 是否编译图形界面（默认开启） |
 
 命令行参数见 `dusk-launcher --help`。
 
@@ -275,7 +324,7 @@ Core 解析 NeoForge maven 元数据时按**最后一个点**切分版本号：
 | `instance.launch()` → spawn → 等待退出 | ✅ 游戏进入渲染线程后由测试手动终止，退出码 143 被正确回传 |
 | 更新语义（`1.0.0` → `1.0.1`） | ✅ 判定「需要更新」→ 新实例 → 切换 → 删旧 |
 
-### 单元测试覆盖（77 个）
+### 单元测试覆盖（87 个）
 
 - mrpack 路径穿越：`..`、绝对路径、盘符、反斜杠变体、NTFS 数据流、Windows 保留名，
   且 `files[]` 违规在**解析阶段**即拒绝，不进入任何下载。
@@ -319,6 +368,18 @@ Core 解析 NeoForge maven 元数据时按**最后一个点**切分版本号：
 > 该整合包在**无可用显示服务**的容器里会在 NeoForge 早期显示窗口阶段退出（退出码 1）。
 > 这是环境限制而非打包问题：同一个实例放进 Xvfb 后即可正常启动。
 
+### 图形界面
+
+- **窗口能正常创建并显示中文**：在真实桌面上确认「阶段一 · 拉取远端整合包 失败」
+  的界面文案为正常中文，不是方块。
+- **失败态文案正确**：出厂占位地址拉不到包时，界面显示阶段一失败并附上两种改法。
+- 单元测试覆盖：进度快照（比例钳制、统计字段、失败标记、日志上限、克隆共享）、
+  下载速度采样、CJK 字体发现（候选路径命中时能读出字体，缺失目录/超深递归返回 `None`）。
+
+> 视觉回归没做成自动化：本机的 Xvfb + llvmpipe 下 `import`/`ffmpeg` 抓到的是
+> 透明缓冲，eframe 自带的 `EFRAME_SCREENSHOT_TO` 同样读到透明帧。
+> 中文渲染目前由「字体发现」的单元测试 + 人工确认共同保证。
+
 ### 未验证
 
 - **BMCLAPI 镜像的完整下载**：BMCLAPI 的 `302` 会跳到非标准端口（实测 `:4000`），
@@ -332,7 +393,7 @@ Core 解析 NeoForge maven 元数据时按**最后一个点**切分版本号：
 ## 测试
 
 ```bash
-cargo test                                    # 77 个单元测试
+cargo test                                    # 87 个单元测试
 cargo run --example probe_body_limit          # 验证 Core 补丁是否生效
 ```
 
@@ -355,6 +416,8 @@ cargo run --example probe_body_limit          # 验证 Core 补丁是否生效
 | `src/launch.rs` | 阶段四：Java、账号、启动 |
 | `src/mirror.rs` | BMCLAPI + Modrinth 代理组合 |
 | `src/hash.rs` | SHA1 / SHA512 校验 |
+| `src/progress.rs` | 控制台与界面共用的进度快照 |
+| `src/gui.rs` | egui 窗口、CJK 字体探测、速度采样 |
 
 ## 许可
 
