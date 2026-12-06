@@ -1,0 +1,12 @@
+# 构建产物
+/target
+# 运行数据目录
+/dusk-data
+# 构建用 CARGO_HOME（离线依赖缓存）
+/.cargo-home
+# 临时验证产物
+/.e2e
+/.serv
+/.data-test
+/.research
+*.log
