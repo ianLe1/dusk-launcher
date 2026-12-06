@@ -31,8 +31,10 @@
 
 pub mod config;
 pub mod error;
+pub mod gui;
 pub mod hash;
 pub mod install;
+pub mod progress;
 pub mod launch;
 pub mod mirror;
 pub mod mrpack;

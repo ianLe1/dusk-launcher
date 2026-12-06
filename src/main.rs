@@ -18,38 +18,81 @@ use dusk_launcher::hash;
 use dusk_launcher::install;
 use dusk_launcher::launch::{self, AccountConfig};
 use dusk_launcher::mirror::{DuskMirror, PathPrefixProxy};
+use dusk_launcher::progress::Progress;
 use dusk_launcher::remote;
 use dusk_launcher::state::{self, Decision, LauncherState, LocalInstall, RemoteInfo};
 
 fn main() {
-    match run() {
-        Ok(code) => {
-            if code != 0 {
-                eprintln!("\n游戏进程退出码：{code}");
-                std::process::exit(code);
-            }
-        }
+    let args = match Args::parse() {
+        Ok(args) => args,
         Err(error) => {
-            // 只有一条出口：明确告知阶段与原因，绝不「悄悄退回旧版本」。
-            eprintln!("\n✗ 启动失败");
-            eprintln!("  阶段：{}（{}）", error.stage.label(), error.stage.code());
-            eprintln!("  原因：{}", error.reason);
-            eprintln!("  已中止。不会以过期或未校验的整合包进入服务器。");
+            eprintln!("✗ {error}");
             std::process::exit(1);
         }
-    }
-}
+    };
 
-fn run() -> Result<i32> {
-    let args = Args::parse()?;
     if args.help {
         Args::print_help();
-        return Ok(0);
+        return;
     }
-    pollster::block_on(run_async(args))
+
+    // ---- 图形界面模式 ----
+    // 窗口必须跑在主线程（winit 要求），流水线交给后台线程；两者只通过
+    // `Progress` 快照交换信息，界面不参与任何安装决策。
+    #[cfg(feature = "gui")]
+    if !args.console {
+        let progress = Progress::new(false);
+        let pipeline_progress = progress.clone();
+        let pipeline_args = args.clone();
+        let result = dusk_launcher::gui::run(progress.clone(), move || {
+            run_pipeline(pipeline_args, pipeline_progress)
+        });
+
+        if let Err(error) = result {
+            // 无显示环境（CI、远程 shell、Wayland 缺失）时不该让玩家卡住，
+            // 直接退回控制台模式把活干完。
+            eprintln!("⚠ 无法创建窗口（{error}）");
+            eprintln!("  改用纯文本模式继续。");
+            let progress = Progress::new(true);
+            let code = run_pipeline(args, progress);
+            std::process::exit(code);
+        }
+
+        let snapshot = progress.snapshot();
+        let code = snapshot
+            .exit_code
+            .unwrap_or(if snapshot.failed() { 1 } else { 0 });
+        std::process::exit(code);
+    }
+
+    // ---- 控制台模式 ----
+    let progress = Progress::new(true);
+    let code = run_pipeline(args, progress);
+    std::process::exit(code);
 }
 
-async fn run_async(args: Args) -> Result<i32> {
+/// 跑完整条流水线，返回退出码（不直接 `exit`，以便 GUI 复用同一入口）。
+fn run_pipeline(args: Args, progress: Progress) -> i32 {
+    match pollster::block_on(run_async(args, &progress)) {
+        Ok(code) => {
+            progress.finish(Some(code));
+            code
+        }
+        Err(error) => {
+            progress.fail(&error);
+            // GUI 模式由界面呈现；控制台模式在这里写出唯一一条出口信息。
+            if progress.is_console() {
+                eprintln!("\n✗ 启动失败");
+                eprintln!("  阶段：{}（{}）", error.stage.label(), error.stage.code());
+                eprintln!("  原因：{}", error.reason);
+                eprintln!("  已中止。不会以过期或未校验的整合包进入服务器。");
+            }
+            1
+        }
+    }
+}
+
+async fn run_async(args: Args, progress: &Progress) -> Result<i32> {
     let data_dir = args.data_dir.clone();
     let game_dir = data_dir.join("game");
     let state_path = data_dir.join(config::STATE_FILE);
@@ -61,15 +104,14 @@ async fn run_async(args: Args) -> Result<i32> {
     )?;
 
     // ---- 镜像声明（BMCLAPI 使用声明要求标明来源） ----
-    println!("黄昏启动器 0.1 —— 枪战服务器专用");
     if args.no_mirror {
-        println!("镜像：已禁用（--no-mirror，全部直连源站）");
+        progress.note("镜像：已禁用（--no-mirror，全部直连源站）");
     } else {
-        println!("镜像：{}", <DuskMirror as Mirror>::NAME);
-        println!("来源：{}", <DuskMirror as Mirror>::ATTRIBUTION);
+        progress.note(format!("镜像：{}", <DuskMirror as Mirror>::NAME));
+        progress.note(format!("来源：{}", <DuskMirror as Mirror>::ATTRIBUTION));
         match &args.modrinth_mirror {
-            Some(proxy) => println!("Modrinth 代理：{proxy}"),
-            None => println!("Modrinth 代理：未配置（cdn.modrinth.com 直连）"),
+            Some(proxy) => progress.note(format!("Modrinth 代理：{proxy}")),
+            None => progress.note("Modrinth 代理：未配置（cdn.modrinth.com 直连）"),
         }
     }
 
@@ -110,19 +152,19 @@ async fn run_async(args: Args) -> Result<i32> {
 
     // ---- 阶段一：拉取远端 ----
     let uri = args.remote_uri()?;
-    println!("\n[1/4] 检查远端整合包：{uri}");
+    progress.section(Stage::RemoteFetch, format!("[1/4] 检查远端整合包：{uri}"));
     let pack = remote::fetch(&uri, &cache_dir, &storage, &downloader, &current).await?;
-    println!(
-        "  · 远端 versionId：{}（{}）",
+    progress.note(format!(
+        "远端 versionId：{}（{}）",
         version_label(&pack),
         if pack.downloaded {
             "已下载"
         } else {
             "命中缓存"
         }
-    );
+    ));
     if pack.index.version_id.trim().is_empty() {
-        println!("  ! 远端 mrpack 没有 versionId，将退化为清单哈希比对");
+        progress.note("远端 mrpack 没有 versionId，将退化为清单哈希比对");
     }
 
     // ---- 阶段一（续）：版本判定 ----
@@ -138,28 +180,40 @@ async fn run_async(args: Args) -> Result<i32> {
     });
 
     let verdict = state::decide(local.as_ref(), &remote_info);
-    println!("  · 判定：{}（{}）", verdict.decision, verdict.reason);
+    progress.note(format!("判定：{}（{}）", verdict.decision, verdict.reason));
     let mut decision = verdict.decision;
 
     // 「判定为最新」还要过一道逐文件校验：玩家可能删了 mod，或者上次写入被中断。
     if decision == Decision::UpToDate && !args.skip_verify {
         match local.as_ref() {
             None => {
-                println!("  · 缺少本地实例记录，改判为需要安装");
+                progress.note("缺少本地实例记录，改判为需要安装");
                 decision = Decision::Install;
             }
             Some(local) => match install::verify_installed_pack(&local.instance_dir) {
-                Ok(count) => println!("  · 逐文件校验通过（{count} 个文件）"),
+                Ok(count) => progress.note(format!("逐文件校验通过（{count} 个文件）")),
                 Err(error) => {
-                    println!("  ! {error}");
-                    println!("  · 已安装实例与装机清单不符，改判为完整重装");
+                    progress.note(error.to_string());
+                    progress.note("已安装实例与装机清单不符，改判为完整重装");
                     decision = Decision::Install;
                 }
             },
         }
     }
 
-    finish(args, storage, downloader, current, state_path, decision, pack).await
+    let monitor = downloader.monitor();
+    finish(
+        args,
+        storage,
+        downloader,
+        current,
+        state_path,
+        decision,
+        pack,
+        progress,
+        Some(monitor),
+    )
+    .await
 }
 
 /// 阶段二~五：安装（按需）、切换、启动。
@@ -171,19 +225,22 @@ async fn finish(
     state_path: PathBuf,
     decision: Decision,
     pack: remote::RemotePack,
+    progress: &Progress,
+    monitor: Option<phanerite_core::download::group::Monitor>,
 ) -> Result<i32> {
     if args.check_only {
-        println!("\n--check-only：仅检测，不安装、不启动。");
+        progress.note("--check-only：仅检测，不安装、不启动。");
+        progress.finish(Some(0));
         return Ok(0);
     }
 
     if decision.needs_install() {
-        println!(
-            "\n[2/4] 安装并校验整合包（{} → {}）",
-            decision, version_label(&pack)
+        progress.section(
+            Stage::FileDownload,
+            format!("[2/4] 安装并校验整合包（{} → {}）", decision, version_label(&pack)),
         );
         let declared = pack.index.client_files().count();
-        println!("  · 清单声明 {declared} 个文件");
+        progress.note(format!("清单声明 {declared} 个文件"));
 
         let outcome = install::install_pack(
             &storage,
@@ -191,23 +248,25 @@ async fn finish(
             &pack.archive(),
             &pack.index,
             &pack.index_raw,
+            progress,
+            monitor,
         )
         .await?;
 
-        println!("  · 实例目录：{}", outcome.instance_dir.display());
-        println!(
-            "  · 完成：{} 个 mrpack 文件 + {} 个 Core 任务",
+        progress.note(format!("实例目录：{}", outcome.instance_dir.display()));
+        progress.note(format!(
+            "完成：{} 个 mrpack 文件 + {} 个 Core 任务",
             outcome.pack_file_count, outcome.core_task_count
-        );
+        ));
         if !outcome.override_report.overwrote_downloads.is_empty() {
-            println!(
-                "  · overrides 覆盖了 {} 个已下载文件（按 mrpack 语义以包内为准）",
+            progress.note(format!(
+                "overrides 覆盖了 {} 个已下载文件（按 mrpack 语义以包内为准）",
                 outcome.override_report.overwrote_downloads.len()
-            );
+            ));
         }
 
         // ---- 阶段五：切换生效指针（原子写） ----
-        println!("\n[3/4] 切换生效实例");
+        progress.section(Stage::InstanceSwitch, "[3/4] 切换生效实例");
         current.version_id = Some(pack.index.version_id.clone());
         current.instance_id = Some(outcome.instance_id.clone());
         current.mrpack_sha512 = Some(pack.mrpack_sha512.clone());
@@ -219,14 +278,14 @@ async fn finish(
             Stage::InstanceSwitch,
             format!("写入 {}", state_path.display()),
         )?;
-        println!("  · 指针已指向 {}", outcome.instance_id);
+        progress.note(format!("指针已指向 {}", outcome.instance_id));
 
         let removed = install::cleanup_superseded(&storage, &outcome.instance_id);
         if !removed.is_empty() {
-            println!("  · 已清理旧实例：{}", removed.join(", "));
+            progress.note(format!("已清理旧实例：{}", removed.join(", ")));
         }
     } else {
-        println!("\n[2/4] 已是最新，跳过安装");
+        progress.section(Stage::VersionCheck, "[2/4] 已是最新，跳过安装");
         // 已对齐时也要刷新条件请求凭据，避免下次全量下载。
         if current.etag != pack.etag || current.last_modified != pack.last_modified {
             current.etag = pack.etag.clone();
@@ -242,10 +301,11 @@ async fn finish(
         .clone()
         .ok_or_else(|| StageError::new(Stage::InstanceSwitch, "状态中没有生效实例，无法启动"))?;
 
-    println!("\n[4/4] 启动游戏");
-    println!("  · 账号：{}", args.account.describe());
-    let code = launch::launch(&storage, &downloader, &instance_id, &args.account).await?;
-    println!("  · 游戏已退出，退出码 {code}");
+    progress.section(Stage::Launch, "[4/4] 启动游戏");
+    progress.note(format!("账号：{}", args.account.describe()));
+    let code =
+        launch::launch(&storage, &downloader, &instance_id, &args.account, progress).await?;
+    progress.note(format!("游戏已退出，退出码 {code}"));
     Ok(code)
 }
 
@@ -268,6 +328,7 @@ fn now_epoch() -> String {
 }
 
 /// 命令行参数。
+#[derive(Clone)]
 struct Args {
     data_dir: PathBuf,
     remote: Option<String>,
@@ -275,6 +336,7 @@ struct Args {
     no_mirror: bool,
     concurrency: u8,
     account: AccountConfig,
+    console: bool,
     check_only: bool,
     skip_verify: bool,
     help: bool,
@@ -298,6 +360,7 @@ impl Args {
                     username: config::DEFAULT_OFFLINE_USERNAME.to_string(),
                 },
             },
+            console: false,
             check_only: false,
             skip_verify: false,
             help: false,
@@ -311,6 +374,7 @@ impl Args {
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--help" | "-h" => args.help = true,
+                "--console" => args.console = true,
                 "--check-only" => args.check_only = true,
                 "--skip-verify" => args.skip_verify = true,
                 "--no-mirror" => args.no_mirror = true,
@@ -400,6 +464,7 @@ impl Args {
              \x20 --modrinth-mirror <URL>  Modrinth / GitHub 的路径前缀代理\n\
              \x20 --no-mirror             禁用 BMCLAPI，全部直连源站\n\
              \x20 --concurrency <N>       下载并发度（默认 16）\n\
+             \x20 --console                使用纯文本模式（不打开窗口）\n\
              \x20 --check-only             只做拉取与版本判定，不安装不启动\n\
              \x20 --skip-verify            跳过启动前的逐文件校验（不推荐）\n\
              \x20 --remote <URL>           覆盖编译期固定 URI（仅联调）\n\

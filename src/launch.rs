@@ -19,6 +19,7 @@ use phanerite_core::utils::state::Ready;
 use url::Url;
 
 use crate::error::{Result, Stage, StageResult};
+use crate::progress::Progress;
 
 /// 账号配置。
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ pub async fn launch<D: Downloader>(
     downloader: &D,
     instance_id: &str,
     account: &AccountConfig,
+    progress: &Progress,
 ) -> Result<i32> {
     let instance = Instance::open(instance_id, storage).await.stage_ctx(
         Stage::Launch,
@@ -64,10 +66,10 @@ pub async fn launch<D: Downloader>(
         .get_or_install::<Zulu>(java_major, downloader, async |storage| storage)
         .await
         .stage_ctx(Stage::JavaInstall, format!("需要 Java {java_major}"))?;
-    println!(
-        "  · Java：{} {}（major {}）",
+    progress.note(format!(
+        "Java：{} {}（major {}）",
         java.name, java.version, java.major
-    );
+    ));
 
     let instance = instance.bind_java(java).await.stage(Stage::JavaInstall)?;
     let instance = instance.ensure_ready();

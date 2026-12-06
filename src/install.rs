@@ -52,6 +52,7 @@ use crate::error::{Result, Stage, StageError, StageResult};
 use crate::hash;
 use crate::mrpack::index::{LoaderSpec, MrpackFile, MrpackIndex};
 use crate::mrpack::{MrpackArchive, OverrideReport, path as mrpath};
+use crate::progress::Progress;
 
 /// 安装成功的产物。
 #[derive(Debug, Clone)]
@@ -107,6 +108,8 @@ pub async fn install_pack<'a, D: Downloader>(
     pack: &MrpackArchive,
     index: &MrpackIndex,
     index_raw: &[u8],
+    progress: &Progress,
+    monitor: Option<phanerite_core::download::group::Monitor>,
 ) -> Result<InstallOutcome> {
     let minecraft = index
         .minecraft_version()
@@ -170,6 +173,7 @@ pub async fn install_pack<'a, D: Downloader>(
         .await
         .stage_ctx(Stage::InstanceCreate, format!("创建实例 {instance_id}"))?;
     let java_major = instance.java_major();
+    progress.note(format!("Minecraft {minecraft}（需要 Java {java_major}）"));
 
     // ---- Java（NeoForge 安装器需要真跑 java，所以必须先绑定） ----
     let java_manager = JavaManager::new(storage).await;
@@ -183,6 +187,10 @@ pub async fn install_pack<'a, D: Downloader>(
         .stage(Stage::JavaInstall)?;
 
     // ---- 加载器 ----
+    match loader.version() {
+        Some(v) => progress.note(format!("安装加载器 {} {v}", loader.name())),
+        None => progress.note("无加载器（vanilla）"),
+    }
     install_loader(&mut instance, &loader, &minecraft, downloader).await?;
 
     // ---- 收集下载任务 ----
@@ -240,7 +248,13 @@ pub async fn install_pack<'a, D: Downloader>(
     }
 
     // ---- 并发下载（Core 任务 + mrpack files 一起） ----
+    let total_tasks = core_task_count + pack_files.len();
+    progress.note(format!("共 {total_tasks} 个下载任务，并发 {concurrency}", concurrency = downloader.concurrency().max(1)));
+
     let concurrency = downloader.concurrency().max(1);
+    let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = spawn_progress_poller(progress, monitor, done_flag.clone());
+
     let reported: Vec<(String, std::result::Result<(), CoreError>)> = stream::iter(tasks)
         .map(|(label, task)| async move {
             let outcome = downloader.download(task).await;
@@ -249,6 +263,12 @@ pub async fn install_pack<'a, D: Downloader>(
         .buffer_unordered(concurrency)
         .collect()
         .await;
+
+    // 下载结束，停掉轮询线程
+    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = poller {
+        let _ = handle.join();
+    }
 
     let failures: Vec<String> = reported
         .iter()
@@ -308,7 +328,7 @@ pub async fn install_pack<'a, D: Downloader>(
     )?;
 
     // ---- Core 侧完整性闸门 ----
-    enforce_integrity(&instance, downloader).await?;
+    enforce_integrity(&instance, downloader, progress).await?;
 
     Ok(InstallOutcome {
         instance_id,
@@ -318,6 +338,37 @@ pub async fn install_pack<'a, D: Downloader>(
         index_sha512,
         core_task_count,
     })
+}
+
+/// 起一个后台线程把 Core 的 `Monitor` 轮询进 [`Progress`]。
+///
+/// Core 的每个 `DownloadProcess` 都是原子量，`Monitor::current()` 这类方法是
+/// 纯粹的无锁遍历，因此在新线程里 `block_on` 它们不会阻塞执行器。
+fn spawn_progress_poller(
+    progress: &Progress,
+    monitor: Option<phanerite_core::download::group::Monitor>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let monitor = monitor?;
+    let progress = progress.clone();
+    std::thread::Builder::new()
+        .name("dusk-progress".to_string())
+        .spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let (current, total, finished, inflight, known) = pollster::block_on(async {
+                    (
+                        monitor.current().await,
+                        monitor.total().await,
+                        monitor.finished().await,
+                        monitor.downloading().await,
+                        monitor.len(),
+                    )
+                });
+                progress.download(current, total, finished, inflight, known);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        })
+        .ok()
 }
 
 /// 按 mrpack 声明的加载器在 Core 上安装。
@@ -510,6 +561,7 @@ async fn repair_pack_files<'a, D: Downloader>(
 async fn enforce_integrity<R, C, D: Downloader>(
     instance: &Instance<'_, R, C>,
     downloader: &D,
+    progress: &Progress,
 ) -> Result<()> {
     let mut previous = usize::MAX;
 
@@ -528,11 +580,11 @@ async fn enforce_integrity<R, C, D: Downloader>(
         let count = pending.len();
         if count == previous {
             // 上一轮已成功下载并校验过，残留只可能是解压类任务。
-            println!("  · 剩余 {count} 个解压类任务，对应归档已校验，视为完整");
+            progress.note(format!("剩余 {count} 个解压类任务，对应归档已校验，视为完整"));
             return Ok(());
         }
 
-        println!("  · 完整性检查：{count} 项待补齐（第 {round} 轮）");
+        progress.note(format!("完整性检查：{count} 项待补齐（第 {round} 轮）"));
 
         let concurrency = downloader.concurrency().max(1);
         let errors: Vec<CoreError> = stream::iter(pending)

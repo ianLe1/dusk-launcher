@@ -5,6 +5,13 @@ edition = "2024"
 description = "面向 MC 枪战服务器的 Phanerite Core 专用启动器"
 license = "MIT OR Apache-2.0"
 
+[features]
+# 图形界面：默认开启。服务器 / CI 可以 `--no-default-features` 得到纯文本版本。
+default = ["gui"]
+gui = ["dep:eframe"]
+# 仅供 CI/本地验证：让 eframe 在第 2 帧后截图并退出（配合 EFRAME_SCREENSHOT_TO）
+gui-screenshot = ["gui", "eframe/__screenshot"]
+
 [lib]
 name = "dusk_launcher"
 path = "src/lib.rs"
@@ -24,6 +31,13 @@ sha1 = "0.10"
 sha2 = "0.10"
 url = "2"
 zip = "2"
+# 纯 Rust、无 webview 的原生窗口；不启用 wgpu / accesskit 以缩短构建
+eframe = { version = "0.38", optional = true, default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "x11",
+    "wayland",
+] }
 
 # 上游 phanerite-core 0.1.1 把 trillium 的响应体上限（默认 10 MiB）原样继承，
 # 导致任何 >10 MiB 的单个文件（原版客户端 jar、Java 运行时、大体积 mod）
